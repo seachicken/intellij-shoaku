@@ -512,6 +512,7 @@ function restoreGoal(goal) {
   }).catch(error => {
     unavailableGoals.add(goal.shoakuId);
     startupWorkflowByGoal.set(startupGoalKey(goal), { stage: 'error', detail: error.message });
+    logWarn(`Cannot restore session ${goal.shoakuId}: ${error.message}`);
   }).finally(() => {
     startingGoals.delete(goal.shoakuId);
     syncShoakuLists(initializeParams.initializationOptions.filePath)

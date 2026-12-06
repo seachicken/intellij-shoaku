@@ -530,14 +530,16 @@ private fun SessionDetailContent(
     modifier: Modifier = Modifier
 ) {
     if (session.sessionId == null) {
+        val workflow = session.workflow
         Column(modifier.padding(TodoMetrics.horizontalPadding), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             SessionSectionHeader(title = session.content)
-            Text(if (session.workflow?.stage in listOf("notStarted", "pending")) "Waiting…" else "Preparing…",
-                color = TodoColors.secondaryText, fontSize = 12.sp)
-            session.workflow?.takeIf { it.stage == "error" }?.let {
-                Text(it.detail, color = TodoColors.secondaryText, fontSize = 12.sp)
+            val detail = when (workflow?.stage) {
+                "error" -> workflow.detail
+                "notStarted", "pending" -> "Waiting…"
+                else -> "Preparing…"
             }
-            if (session.workflow?.stage == "error") {
+            Text(detail, color = TodoColors.secondaryText, fontSize = 12.sp)
+            if (workflow?.stage == "error") {
                 DefaultButton(onClick = { project?.sendNotificationToShoakuServer {
                     it.startSession(StartSessionParams(session.shoakuId, session.line))
                 } }, enabled = project != null) { Text("Try again") }
