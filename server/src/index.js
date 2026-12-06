@@ -30,6 +30,7 @@ import { nextQueueGoal } from './goal-queue.js';
 import { ConversationUpdates } from './conversation-updates.js';
 import { GoalsFileWatcher } from './goals-file-watcher.js';
 import { goalRequirements, requirementSnapshots } from './goal-requirements.js';
+import { canClassifyGoal, decisionsConnection, GoalDecisions } from './goal-decisions.js';
 import { SessionOwner } from './session-owner.js';
 const sessionOwner = new SessionOwner();
 
@@ -108,6 +109,8 @@ let config;
 let initializeParams;
 let lspInputBuilder;
 const goalInputBuilders = new Map();
+let goalDecisions;
+let decisionsStatus = 'off';
 const conversationUpdates = new ConversationUpdates(refreshGoal, (id, error) => {
   const chat = chatByShoakuId.get(id);
   if (chat) chat.status.requiredInput = `Could not update the design or plan: ${error.message}. Please retry in the conversation.`;
@@ -119,7 +122,7 @@ const conversationUpdates = new ConversationUpdates(refreshGoal, (id, error) => 
 function goalInputBuilderFor(id) {
   if (!goalInputBuilders.has(id)) {
     const builder = new AgentInputBuilder(initializeParams.rootPath, 3000);
-    builder.onAgentInput(input => conversationUpdates.enqueue(id, input));
+    builder.onAgentInput((input, goalChange) => conversationUpdates.enqueue(id, input, undefined, goalChange));
     goalInputBuilders.set(id, builder);
   }
   return goalInputBuilders.get(id);
@@ -358,17 +361,41 @@ function connectToAppServer() {
   });
 }
 
-async function refreshGoal(shoakuId, input) {
+async function checkGoalPlan(shoakuId, chat, input, change) {
+  if (!goalDecisions || !change || !canClassifyGoal(change) || !chat.temporaryWorkspace ||
+      chat.status.requiredInput || chat.explorerDispatchPending) return;
+  const planPath = join(chat.temporaryWorkspace, '.shoaku', 'PLANS.md');
+  const currentPlan = () => readFile(planPath, 'utf8').catch(() => '');
+  const plan = await currentPlan();
+  if (!plan.trim()) return;
+  const started = Date.now();
+  const { probability, reason, retryAt } = await goalDecisions.unchanged(input);
+  logInfo(`Goal Decisions ${shoakuId}: ${probability ?? reason} (${Date.now() - started} ms)`);
+  const status = retryAt ? 'unavailable' : probability !== undefined ? 'on' : decisionsStatus;
+  if (status !== decisionsStatus) {
+    decisionsStatus = status;
+    syncShoakuLists(initializeParams.initializationOptions.filePath).catch(error => logWarn(error.message));
+  }
+  if (retryAt) return { retryAt };
+  return {
+    unchanged: probability >= 0.98 && await currentPlan() === plan &&
+      !conversationUpdates.hasActiveTurn(shoakuId) && !chat.status.requiredInput && !chat.explorerDispatchPending
+  };
+}
+
+async function refreshGoal(shoakuId, input, goalChange) {
   const session = shoakuToSession.get(shoakuId);
   const chat = chatByShoakuId.get(shoakuId);
   const goal = findItemByShoakuId(lists, shoakuId);
   if (!session || !chat || !goal) return;
-  chat.status.requiredInput = '';
   if (chat.mode === 'review') {
+    chat.status.requiredInput = '';
     const snapshot = JSON.parse(await readFile(join(chat.temporaryWorkspace, '.shoaku/pr-review.json'), 'utf8'));
     await generatePrDesign(shoakuId, session.navigatorThreadId, chat.temporaryWorkspace, snapshot, goal, input);
     return;
   }
+  const decision = await checkGoalPlan(shoakuId, chat, input, goalChange);
+  if (decision?.retryAt) return decision;
   await sendAppRequest('thread/inject_items', {
     threadId: shoakuToSession.get(shoakuId).navigatorThreadId,
     items: [
@@ -385,6 +412,8 @@ async function refreshGoal(shoakuId, input) {
     ]
   });
 
+  if (decision?.unchanged) return;
+  chat.status.requiredInput = '';
   const submissionsBefore = chat.planSubmissions || 0;
   await startTurn({
     threadId: shoakuToSession.get(shoakuId).navigatorThreadId,
@@ -759,9 +788,11 @@ async function startNewSession(goalItem) {
       }
     }
   );
-  goalInputBuilderFor(shoakuId).ingest({ type: inputType.GOAL_HUMAN, content: {
-    goal: goalItem.content, requirements: goalItem.children
-  } });
+  await syncShoakuLists(initializeParams.initializationOptions.filePath);
+  const latestGoal = findItemByShoakuId(lists, shoakuId);
+  if (latestGoal) {
+    goalInputBuilderFor(shoakuId).ingest({ type: inputType.GOAL_HUMAN, content: goalRequirements(latestGoal) });
+  }
 }
 
 async function resumeSession(shoakuId) {
@@ -884,8 +915,7 @@ async function resumeSession(shoakuId) {
   }
   if (!savedPlan?.trim() && !chat.status.goalStatus) {
     const goal = findItemByShoakuId(lists, shoakuId);
-    if (goal) goalInputBuilderFor(shoakuId).ingest({ type: inputType.GOAL_HUMAN,
-      content: { goal: goal.content, children: goal.children } });
+    if (goal) goalInputBuilderFor(shoakuId).ingest({ type: inputType.GOAL_HUMAN, content: goalRequirements(goal) });
   }
   await syncShoakuLists(initializeParams.initializationOptions.filePath);
 
@@ -1042,7 +1072,8 @@ async function syncShoakuListsNow(filePath) {
   if (filePath !== initializeParams.initializationOptions.filePath) return;
   process.stdout.write(
     buildNotification('shoaku/syncGoals', {
-      lists
+      lists,
+      decisionsStatus
     })
   );
   refreshGoalQueue();
@@ -1113,6 +1144,16 @@ process.stdin.on('data', async (chunk) => {
             }
           });
           config = await readFile(join(shoakuDir, 'config.yaml'), { encoding: 'utf8' }).then((content) => YAML.parse(content));
+          const decisionsApi = decisionsConnection(config, process.env);
+          goalDecisions = decisionsApi && new GoalDecisions(decisionsApi);
+          decisionsStatus = 'off';
+          if (decisionsApi) {
+            decisionsStatus = 'on';
+            logInfo(`Goal Decisions: enabled, destination ${decisionsApi.url.origin}`);
+          } else if (config?.decisions === true) {
+            decisionsStatus = 'unavailable';
+            logWarn('Goal Decisions: unavailable (requires OPENAI_BASE_URL over HTTPS and OPENAI_API_KEY)');
+          }
 
           initializeParams = message.params;
           await syncShoakuLists(initializeParams.initializationOptions.filePath);
@@ -1292,7 +1333,7 @@ async function watchGoalsFileUpdates() {
         if (!builder.prevOperation.has(inputType.GOAL_HUMAN)) {
           builder.prevOperation.set(inputType.GOAL_HUMAN, before);
         }
-        builder.ingest({ type: inputType.GOAL_HUMAN, content });
+        builder.ingest({ type: inputType.GOAL_HUMAN, content, humanGoalsFile: true });
       }
       previous = current;
   }, err => {

@@ -11,10 +11,10 @@ export class ConversationUpdates {
     return this.goals.get(id);
   }
   started(id, turn) { this.state(id).turns.add(turn); }
-  enqueue(id, input, turn) {
+  enqueue(id, input, turn, goalChange) {
     const state = this.state(id);
     if (turn) state.turns.add(turn);
-    state.pending.push({ input, turn });
+    state.pending.push({ input, turn, goalChange });
     this.flush(id);
   }
   completed(id, turn, status = 'completed') {
@@ -30,12 +30,25 @@ export class ConversationUpdates {
   }
   async flush(id) {
     const state = this.state(id);
-    if (state.running || state.turns.size || !state.pending.length) return;
+    if (state.running || state.retryTimer || state.turns.size || !state.pending.length) return;
     state.running = true;
-    const input = state.pending.splice(0).map(item => item.input).join('\n\n');
-    try { await this.refresh(id, input); }
+    const batch = state.pending.splice(0);
+    const input = batch.map(item => item.input).join('\n\n');
+    const goalChange = batch.every(item => item.goalChange)
+      ? { before: batch[0].goalChange.before, after: batch.at(-1).goalChange.after }
+      : undefined;
+    try {
+      const result = await this.refresh(id, input, goalChange);
+      if (result?.retryAt) {
+        state.pending.unshift(...batch);
+        state.retryTimer = setTimeout(() => {
+          state.retryTimer = undefined;
+          this.flush(id);
+        }, Math.max(0, result.retryAt - Date.now())).unref();
+      }
+    }
     catch (error) {
-      if (error.code === 'CONVERSATION_BUSY' && state.turns.size) state.pending.unshift({ input });
+      if (error.code === 'CONVERSATION_BUSY' && state.turns.size) state.pending.unshift(...batch);
       else this.onError(id, error);
     }
     finally {

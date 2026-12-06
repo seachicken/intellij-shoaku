@@ -749,6 +749,7 @@ private fun SessionTaskPane(
                 trailing = {
                     TokenUsageIndicator(
                         tokenUsage = effectiveTokenUsage,
+                        decisionsStatus = viewModel.decisionsStatus,
                         status = session.status,
                         workflow = session.workflow,
                         onIncreaseBudget = {
@@ -2426,6 +2427,7 @@ private fun finalCheckResponse(messages: List<Message>): Message? =
 @Composable
 private fun TokenUsageIndicator(
     tokenUsage: TokenUsageUi?,
+    decisionsStatus: String?,
     status: AgentStatusUi? = null,
     workflow: GoalWorkflowUi? = null,
     onIncreaseBudget: (() -> Unit)? = null
@@ -2563,6 +2565,7 @@ private fun TokenUsageIndicator(
                 TokenUsagePopupContent(
                     tokenUsage = tokenUsage,
                     activity = activity,
+                    decisionsStatus = decisionsStatus,
                     onIncreaseBudget = onIncreaseBudget
                 )
             }
@@ -2574,6 +2577,7 @@ private fun TokenUsageIndicator(
 private fun TokenUsagePopupContent(
     tokenUsage: TokenUsageUi,
     activity: List<AgentActivityState>,
+    decisionsStatus: String?,
     onIncreaseBudget: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -2587,8 +2591,10 @@ private fun TokenUsagePopupContent(
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 text = "Token budget",
@@ -2596,6 +2602,15 @@ private fun TokenUsagePopupContent(
                 fontWeight = FontWeight.SemiBold,
                 color = TodoColors.primaryText
             )
+            val decisionsLabel = when (decisionsStatus) {
+                "off" -> "Decisions off"
+                "on" -> "Decisions on"
+                "unavailable" -> "Decisions unavailable"
+                else -> null
+            }
+            if (decisionsLabel != null) {
+                Text(decisionsLabel, color = TodoColors.popupSecondaryText, fontSize = 11.sp)
+            }
         }
         TokenUsageCard(
             tokenUsage = tokenUsage,

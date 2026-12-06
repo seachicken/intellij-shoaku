@@ -58,7 +58,8 @@ export default class AgentInputBuilder {
     clearTimeout(this.timer);
     this.timer = setTimeout(async () => {
       let lastOperation = new Map();
-      for (const event of this.events.splice(0)) {
+      const events = this.events.splice(0);
+      for (const event of events) {
         switch (event.type) {
           case inputType.LSP:
             if (event.content.method === 'textDocument/didChange') {
@@ -76,6 +77,9 @@ export default class AgentInputBuilder {
       }
 
       const chunks = [];
+      const candidate = events.every(event => event.humanGoalsFile)
+        ? { before: this.prevOperation.get(inputType.GOAL_HUMAN), after: lastOperation.get(inputType.GOAL_HUMAN) }
+        : undefined;
       for (const [type, content] of lastOperation) {
         if (type === inputType.LSP) {
           chunks.push(`Driver operations:\n${content}`);
@@ -85,7 +89,7 @@ export default class AgentInputBuilder {
         }
         this.prevOperation.set(type, structuredClone(content));
       }
-      if (chunks.length) for (const listener of this.listeners) listener(chunks.join('\n\n'));
+      if (chunks.length) for (const listener of this.listeners) listener(chunks.join('\n\n'), candidate);
 
     }, this.debounceMs);
   }

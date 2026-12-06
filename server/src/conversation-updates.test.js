@@ -35,6 +35,51 @@ test('does not apply requests from interrupted or failed conversations', async (
   assert.deepEqual(updates, ['Final direction']);
 });
 
+test('a Markdown edit cannot suppress a conversation update queued with it', async () => {
+  const updates = [];
+  const queue = new ConversationUpdates(async (_, input, goalChange) => updates.push({ input, goalChange }));
+  const goalChange = { before: 'Keep compatibility', after: 'Preserve compatibility' };
+  queue.enqueue('goal', 'Markdown edit', undefined, goalChange);
+  await tick();
+  assert.deepEqual(updates[0], { input: 'Markdown edit', goalChange });
+
+  queue.started('goal', 'conversation');
+  queue.enqueue('goal', 'Markdown edit', undefined, goalChange);
+  queue.enqueue('goal', 'New requirement from the conversation', 'conversation');
+  queue.completed('goal', 'conversation');
+  await tick();
+  assert.deepEqual(updates[1], {
+    input: 'Markdown edit\n\nNew requirement from the conversation', goalChange: undefined
+  });
+});
+
+test('holds Markdown edits during a Decisions outage and retries them together after the wait', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const attempts = [];
+  const queue = new ConversationUpdates(async (id, input, goalChange) => {
+    attempts.push({ id, input, goalChange });
+    if (attempts.length === 1) return { retryAt: Date.now() + 60_000 };
+  });
+
+  queue.enqueue('goal', 'First edit', undefined, { before: 'first', after: 'second' });
+  await tick();
+  queue.enqueue('goal', 'Second edit', undefined, { before: 'second', after: 'third' });
+  queue.enqueue('other', 'Independent update');
+  await tick();
+
+  t.mock.timers.tick(59_999);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1].id, 'other');
+  t.mock.timers.tick(1);
+  await tick();
+  assert.deepEqual(attempts[2], {
+    id: 'goal',
+    input: 'First edit\n\nSecond edit',
+    goalChange: { before: 'first', after: 'third' }
+  });
+  assert.equal(queue.busy('goal'), false);
+});
+
 test('serializes refreshes and preserves a new request while documents are updating', async () => {
   const updates = [], settled = [];
   let release;

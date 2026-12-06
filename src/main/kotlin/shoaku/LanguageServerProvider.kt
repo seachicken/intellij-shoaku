@@ -91,6 +91,7 @@ private class LanguageServerDescriptor(project: Project) : AppLanguageServerDesc
         fun syncGoals(params: SyncGoalsParams) {
             project.service<ShoakuSettings>().viewModel.apply {
                 items = params.lists
+                decisionsStatus = params.decisionsStatus
                 hasReceivedGoals = true
             }
         }
@@ -98,7 +99,8 @@ private class LanguageServerDescriptor(project: Project) : AppLanguageServerDesc
 }
 
 data class SyncGoalsParams(
-    val lists: List<Item>
+    val lists: List<Item>,
+    val decisionsStatus: String? = null
 )
 
 data class Item(

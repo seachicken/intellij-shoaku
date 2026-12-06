@@ -31,6 +31,7 @@ class ShoakuViewModel {
     var requestedSessionId by mutableStateOf<String?>(null)
     var items by mutableStateOf<List<Item>>(emptyList())
     var hasReceivedGoals by mutableStateOf(false)
+    var decisionsStatus by mutableStateOf<String?>(null)
     var goalFilter by mutableStateOf(GoalFilter.All)
     var selectedReviewLocation by mutableStateOf<ReviewLocation?>(null)
     val tokenBudgetOverrides = mutableStateMapOf<String, Int>()
