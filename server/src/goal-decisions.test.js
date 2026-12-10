@@ -5,6 +5,8 @@ import { canClassifyGoal, decisionsConnection, GoalDecisions } from './goal-deci
 const leaf = goal => ({ goal, children: [] });
 const before = { goal: 'Improve export', children: [leaf('Keep CSV support')] };
 const reworded = { ...before, children: [leaf('Preserve CSV support')] };
+const withNote = { ...before, children: [...before.children, leaf('aaa')] };
+const withNewFormat = { ...before, children: [...before.children, leaf('Add PDF export')] };
 const config = { decisions: true };
 const env = {
   OPENAI_API_KEY: 'test',
@@ -24,7 +26,6 @@ test('Decisions requires opt-in and uses only the explicitly configured HTTPS de
 
 test('checks added and removed notes but passes checkbox changes directly to Navigator', () => {
   assert.equal(canClassifyGoal({ before, after: reworded }), true);
-  const withNote = { ...before, children: [...before.children, leaf('aaa')] };
   assert.equal(canClassifyGoal({ before, after: withNote }), true);
   assert.equal(canClassifyGoal({ before: withNote, after: before }), true);
   const completed = { ...before, children: [{ ...before.children[0], checked: true }] };
@@ -34,22 +35,24 @@ test('checks added and removed notes but passes checkbox changes directly to Nav
   assert.equal(canClassifyGoal({ after: before }), false);
 });
 
-test('sends only the changed lines in one classification request per edit', async () => {
+test('classifies goal edits in context and keeps the plan at or above the threshold', async () => {
   const inputs = [];
+  const probabilities = [0.98, 0.97, 0.05];
   const decisions = new GoalDecisions(connection, async (url, request) => {
     assert.equal(url.href, 'https://gateway.example/v1/decisions');
     assert.equal(request.redirect, 'error');
     const { model, input, questions } = JSON.parse(request.body);
     assert.equal(model, 'gpt-6-luna');
-    inputs.push(input);
+    inputs.push(JSON.parse(input));
     return Response.json({
-      answers: [{ type: 'predicate', name: questions[0].name, probability: 0.99 }]
+      answers: [{ type: 'predicate', name: questions[0].name, probability: probabilities.shift() }]
     });
   });
-  assert.deepEqual(await decisions.unchanged('--- /tmp/before\n+++ /tmp/after\n context\n- first\n+ next'),
-    { probability: 0.99 });
-  assert.deepEqual(await decisions.unchanged('+ another'), { probability: 0.99 });
-  assert.deepEqual(inputs, ['- first\n+ next', '+ another']);
+  const edits = [withNote, reworded, withNewFormat].map(after => ({ before, after }));
+  assert.deepEqual(await decisions.unchanged(edits[0]), { probability: 0.98, unchanged: true });
+  assert.deepEqual(await decisions.unchanged(edits[1]), { probability: 0.97, unchanged: false });
+  assert.deepEqual(await decisions.unchanged(edits[2]), { probability: 0.05, unchanged: false });
+  assert.deepEqual(inputs, edits);
 });
 
 test('reports an unavailable endpoint and pauses requests after a failed classification', async () => {
@@ -59,17 +62,17 @@ test('reports an unavailable endpoint and pauses requests after a failed classif
     [Response.json({ answers: [] }), 'request failed or returned no decision'],
     [new Error('timeout'), 'request failed or returned no decision']
   ]) {
-    const inputs = [];
-    const decisions = new GoalDecisions(connection, async (_, request) => {
-      inputs.push(JSON.parse(request.body).input);
+    let requests = 0;
+    const decisions = new GoalDecisions(connection, async () => {
+      requests++;
       if (failure instanceof Error) throw failure;
       return failure;
     });
     const beforeFailure = Date.now();
-    const failureResult = await decisions.unchanged('+ first edit');
+    const failureResult = await decisions.unchanged({ before, after: reworded });
     assert.equal(failureResult.reason, reason);
     assert.ok(failureResult.retryAt >= beforeFailure + 60_000);
-    assert.deepEqual(await decisions.unchanged('+ next edit'), failureResult);
-    assert.deepEqual(inputs, ['+ first edit']);
+    assert.deepEqual(await decisions.unchanged({ before, after: withNote }), failureResult);
+    assert.equal(requests, 1);
   }
 });

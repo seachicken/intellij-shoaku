@@ -30,7 +30,7 @@ import { nextQueueGoal } from './goal-queue.js';
 import { ConversationUpdates } from './conversation-updates.js';
 import { GoalsFileWatcher } from './goals-file-watcher.js';
 import { goalRequirements, requirementSnapshots } from './goal-requirements.js';
-import { canClassifyGoal, decisionsConnection, GoalDecisions } from './goal-decisions.js';
+import { canClassifyGoal, decisionsConnection, decisionsThreshold, GoalDecisions } from './goal-decisions.js';
 import { SessionOwner } from './session-owner.js';
 const sessionOwner = new SessionOwner();
 
@@ -361,26 +361,47 @@ function connectToAppServer() {
   });
 }
 
-async function checkGoalPlan(shoakuId, chat, input, change) {
-  if (!goalDecisions || !change || !canClassifyGoal(change) || !chat.temporaryWorkspace ||
-      chat.status.requiredInput || chat.explorerDispatchPending) return;
+async function checkGoalPlan(shoakuId, chat, change) {
+  if (!goalDecisions) return;
+  const logDecision = (result, navigator, reason) => {
+    logInfo(`Goal Decisions ${shoakuId}: ${result}, threshold=${decisionsThreshold}, navigator=${navigator}, reason=${reason}`);
+  };
+  if (!change || !canClassifyGoal(change)) {
+    logDecision('probability=n/a', 'run', change ? 'missing goal snapshot or checklist changed' : 'update includes other activity');
+    return;
+  }
+  if (!chat.temporaryWorkspace || chat.status.requiredInput || chat.explorerDispatchPending) {
+    logDecision('probability=n/a', 'run', 'workspace unavailable, input required, or Explorer dispatch pending');
+    return;
+  }
   const planPath = join(chat.temporaryWorkspace, '.shoaku', 'PLANS.md');
   const currentPlan = () => readFile(planPath, 'utf8').catch(() => '');
   const plan = await currentPlan();
-  if (!plan.trim()) return;
+  if (!plan.trim()) {
+    logDecision('probability=n/a', 'run', 'no existing plan');
+    return;
+  }
   const started = Date.now();
-  const { probability, reason, retryAt } = await goalDecisions.unchanged(input);
-  logInfo(`Goal Decisions ${shoakuId}: ${probability ?? reason} (${Date.now() - started} ms)`);
+  const { probability, unchanged, reason, retryAt } = await goalDecisions.unchanged(change);
+  const result = `probability=${probability ?? 'n/a'}, elapsedMs=${Date.now() - started}`;
   const status = retryAt ? 'unavailable' : probability !== undefined ? 'on' : decisionsStatus;
   if (status !== decisionsStatus) {
     decisionsStatus = status;
     syncShoakuLists(initializeParams.initializationOptions.filePath).catch(error => logWarn(error.message));
   }
-  if (retryAt) return { retryAt };
-  return {
-    unchanged: probability >= 0.98 && await currentPlan() === plan &&
-      !conversationUpdates.hasActiveTurn(shoakuId) && !chat.status.requiredInput && !chat.explorerDispatchPending
-  };
+  if (retryAt) {
+    logDecision(result, 'defer', reason);
+    return { retryAt };
+  }
+  if (!unchanged) {
+    logDecision(result, 'run', reason ?? 'below threshold');
+    return;
+  }
+  const safeToKeep = await currentPlan() === plan && !conversationUpdates.hasActiveTurn(shoakuId) &&
+    !chat.status.requiredInput && !chat.explorerDispatchPending;
+  logDecision(result, safeToKeep ? 'skip' : 'run',
+    safeToKeep ? 'requirements unchanged' : 'plan or session state changed during classification');
+  return { unchanged: safeToKeep };
 }
 
 async function refreshGoal(shoakuId, input, goalChange) {
@@ -394,7 +415,7 @@ async function refreshGoal(shoakuId, input, goalChange) {
     await generatePrDesign(shoakuId, session.navigatorThreadId, chat.temporaryWorkspace, snapshot, goal, input);
     return;
   }
-  const decision = await checkGoalPlan(shoakuId, chat, input, goalChange);
+  const decision = await checkGoalPlan(shoakuId, chat, goalChange);
   if (decision?.retryAt) return decision;
   await sendAppRequest('thread/inject_items', {
     threadId: shoakuToSession.get(shoakuId).navigatorThreadId,
@@ -415,6 +436,12 @@ async function refreshGoal(shoakuId, input, goalChange) {
   if (decision?.unchanged) return;
   chat.status.requiredInput = '';
   const submissionsBefore = chat.planSubmissions || 0;
+  const planInstruction = chat.planTools
+    ? 'Update the plan from the latest context using shoaku_save_plan, then give a brief summary.'
+    : 'Update the plan from the latest context; return plansMd and requiredInput as JSON.';
+  const markdownInstruction = goalDecisions && goalChange && canClassifyGoal(goalChange)
+    ? ' Compare the Markdown edit with the existing goal. If the edit only rewords an existing requirement or adds a non-actionable note, preserve the existing plansMd exactly and return an empty requiredInput.'
+    : '';
   await startTurn({
     threadId: shoakuToSession.get(shoakuId).navigatorThreadId,
     sandboxPolicy: {
@@ -424,9 +451,7 @@ async function refreshGoal(shoakuId, input, goalChange) {
     input: [
       {
         type: 'text',
-        text: internalNavigatorInput(chat.planTools
-          ? 'Update the plan from the latest context using shoaku_save_plan, then give a brief summary.'
-          : 'Update the plan from the latest context; return plansMd and requiredInput as JSON.')
+        text: internalNavigatorInput(planInstruction + markdownInstruction)
       }
     ],
     ...(chat.planTools ? {} : { outputSchema: {
@@ -1149,7 +1174,7 @@ process.stdin.on('data', async (chunk) => {
           decisionsStatus = 'off';
           if (decisionsApi) {
             decisionsStatus = 'on';
-            logInfo(`Goal Decisions: enabled, destination ${decisionsApi.url.origin}`);
+            logInfo(`Goal Decisions: enabled, destination ${decisionsApi.url.href}, threshold=${decisionsThreshold}`);
           } else if (config?.decisions === true) {
             decisionsStatus = 'unavailable';
             logWarn('Goal Decisions: unavailable (requires OPENAI_BASE_URL over HTTPS and OPENAI_API_KEY)');
