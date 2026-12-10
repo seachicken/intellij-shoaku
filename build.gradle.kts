@@ -9,7 +9,7 @@ plugins {
 }
 
 group = "shoaku"
-version = "0.7.6"
+version = "0.8.0-beta.1"
 
 // Set the JVM language level used to build the project.
 kotlin {
